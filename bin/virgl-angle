@@ -1,0 +1,110 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+ANGLE_DIR="$PREFIX/opt/angle-android/vulkan"
+SOCKET_PATH="$PREFIX/tmp/.virgl_test"
+LOG_FILE="$PREFIX/tmp/virgl-angle.log"
+
+ensure_angle_symlinks() {
+  [ -d "$ANGLE_DIR" ] || {
+    echo "ERROR: ANGLE Vulkan directory not found: $ANGLE_DIR" >&2
+    exit 1
+  }
+  [ -e "$ANGLE_DIR/libEGL.so.1" ] || ln -sf "$ANGLE_DIR/libEGL_angle.so" "$ANGLE_DIR/libEGL.so.1"
+  [ -e "$ANGLE_DIR/libGLESv1_CM.so.1" ] || ln -sf "$ANGLE_DIR/libGLESv1_CM_angle.so" "$ANGLE_DIR/libGLESv1_CM.so.1"
+  [ -e "$ANGLE_DIR/libGLESv2.so.2" ] || ln -sf "$ANGLE_DIR/libGLESv2_angle.so" "$ANGLE_DIR/libGLESv2.so.2"
+}
+
+server_pids() {
+  pgrep -x virgl_test_server 2>/dev/null || true
+}
+
+android_server_pids() {
+  pgrep -f '[v]irgl_test_server_android' 2>/dev/null || true
+}
+
+start_server() {
+  if [ -n "$(server_pids)" ] && [ -S "$SOCKET_PATH" ]; then
+    return 0
+  fi
+
+  if [ -n "$(android_server_pids)" ]; then
+    echo "ERROR: virgl_test_server_android is already running (not ANGLE->Vulkan). Stop it first before starting virgl-angle." >&2
+    return 1
+  fi
+
+  ensure_angle_symlinks
+  rm -f "$SOCKET_PATH"
+
+  nohup env LD_LIBRARY_PATH="$ANGLE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    virgl_test_server --multi-clients --use-egl-surfaceless --use-gles \
+    >"$LOG_FILE" 2>&1 </dev/null &
+
+  local i=0
+  while [ "$i" -lt 30 ]; do
+    if [ -S "$SOCKET_PATH" ] && [ -n "$(server_pids)" ]; then
+      return 0
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+
+  echo "ERROR: virgl_test_server failed to start. Check $LOG_FILE" >&2
+  return 1
+}
+
+stop_server() {
+  local pids
+  local -a pid_arr=()
+  pids="$(server_pids)"
+  if [ -n "$pids" ]; then
+    readarray -t pid_arr <<< "$pids"
+    kill "${pid_arr[@]}" 2>/dev/null || true
+    sleep 0.2
+    pids="$(server_pids)"
+    if [ -n "$pids" ]; then
+      readarray -t pid_arr <<< "$pids"
+      kill -9 "${pid_arr[@]}" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$SOCKET_PATH"
+}
+
+status_server() {
+  local pids android_pids
+  pids="$(server_pids)"
+  android_pids="$(android_server_pids)"
+  if [ -n "$pids" ] && [ -S "$SOCKET_PATH" ]; then
+    echo "virgl-angle: running (virgl_test_server pid(s): ${pids//$'\n'/ }, socket: $SOCKET_PATH)"
+    return 0
+  elif [ -n "$android_pids" ]; then
+    echo "virgl-angle: NOT running (virgl_test_server_android is occupying virgl; pid(s): ${android_pids//$'\n'/ })"
+    return 1
+  else
+    echo "virgl-angle: stopped"
+    return 1
+  fi
+}
+
+case "${1:-status}" in
+  start)
+    start_server
+    ;;
+  stop)
+    stop_server
+    echo "virgl-angle: stopped"
+    ;;
+  restart)
+    stop_server
+    start_server
+    status_server
+    ;;
+  status)
+    status_server
+    ;;
+  *)
+    echo "Usage: virgl-angle {start|stop|restart|status}" >&2
+    exit 2
+    ;;
+esac
