@@ -1,8 +1,26 @@
 diff --git a/include/render/gles2.h b/include/render/gles2.h
-index 6b852dc..5adc782 100644
+index 6b852dc..c5eae6f 100644
 --- a/include/render/gles2.h
 +++ b/include/render/gles2.h
-@@ -103,6 +103,8 @@ struct wlr_gles2_buffer {
+@@ -55,6 +55,7 @@ struct wlr_gles2_renderer {
+ 		bool OES_texture_half_float_linear;
+ 		bool EXT_texture_norm16;
+ 		bool EXT_disjoint_timer_query;
++		bool NV_pack_subimage;
+ 	} exts;
+ 
+ 	struct {
+@@ -87,6 +88,9 @@ struct wlr_gles2_renderer {
+ 
+ 	struct wl_list buffers; // wlr_gles2_buffer.link
+ 	struct wl_list textures; // wlr_gles2_texture.link
++
++	unsigned char *readback_scratch;
++	size_t readback_scratch_cap;
+ };
+ 
+ struct wlr_gles2_render_timer {
+@@ -103,6 +107,8 @@ struct wlr_gles2_buffer {
  	struct wlr_gles2_renderer *renderer;
  	struct wl_list link; // wlr_gles2_renderer.buffers
  	bool external_only;
@@ -11,7 +29,7 @@ index 6b852dc..5adc782 100644
  
  	EGLImageKHR image;
  	GLuint rbo;
-@@ -139,6 +141,9 @@ struct wlr_gles2_render_pass {
+@@ -139,6 +145,9 @@ struct wlr_gles2_render_pass {
  	struct wlr_gles2_render_timer *timer;
  	struct wlr_drm_syncobj_timeline *signal_timeline;
  	uint64_t signal_point;
@@ -22,7 +40,7 @@ index 6b852dc..5adc782 100644
  
  bool is_gles2_pixel_format_supported(const struct wlr_gles2_renderer *renderer,
 diff --git a/render/gles2/pass.c b/render/gles2/pass.c
-index a70ea13..2e7342d 100644
+index a70ea13..2e51de7 100644
 --- a/render/gles2/pass.c
 +++ b/render/gles2/pass.c
 @@ -1,4 +1,5 @@
@@ -31,7 +49,7 @@ index a70ea13..2e7342d 100644
  #include <assert.h>
  #include <pixman.h>
  #include <time.h>
-@@ -7,6 +8,7 @@
+@@ -7,10 +8,15 @@
  #include <wlr/util/transform.h>
  #include "render/egl.h"
  #include "render/gles2.h"
@@ -39,7 +57,15 @@ index a70ea13..2e7342d 100644
  #include "util/matrix.h"
  
  #define MAX_QUADS 86 // 4kb
-@@ -60,6 +62,74 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
+ 
++#ifndef GL_PACK_ROW_LENGTH_NV
++#define GL_PACK_ROW_LENGTH_NV 0x0D02
++#endif
++
+ static const struct wlr_render_pass_impl render_pass_impl;
+ 
+ static struct wlr_gles2_render_pass *get_render_pass(struct wlr_render_pass *wlr_pass) {
+@@ -60,6 +66,88 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
  		glFlush();
  	}
  
@@ -84,21 +110,35 @@ index a70ea13..2e7342d 100644
 +				glReadPixels(0, y1, wlr_buffer->width, dirty_h,
 +					fmt->gl_format, fmt->gl_type, dst + (size_t)y1 * stride);
 +			} else {
++				uint32_t bpp = pixel_format_info_min_stride(drm_fmt, 1);
 +				uint32_t row_bytes = pixel_format_info_min_stride(drm_fmt, dirty_w);
 +				uint32_t x_off_bytes = pixel_format_info_min_stride(drm_fmt, x1);
 +				if (dirty_h == 1) {
 +					glReadPixels(x1, y1, dirty_w, 1, fmt->gl_format, fmt->gl_type,
 +						dst + (size_t)y1 * stride + x_off_bytes);
++				} else if (renderer->exts.NV_pack_subimage &&
++						bpp > 0 && (stride % bpp) == 0) {
++					glPixelStorei(GL_PACK_ROW_LENGTH_NV, (GLint)(stride / bpp));
++					glReadPixels(x1, y1, dirty_w, dirty_h,
++						fmt->gl_format, fmt->gl_type,
++						dst + (size_t)y1 * stride + x_off_bytes);
++					glPixelStorei(GL_PACK_ROW_LENGTH_NV, 0);
 +				} else {
-+					unsigned char *scratch = malloc((size_t)row_bytes * (size_t)dirty_h);
-+					if (scratch != NULL) {
++					size_t need = (size_t)row_bytes * (size_t)dirty_h;
++					if (need > renderer->readback_scratch_cap) {
++						unsigned char *nb = realloc(renderer->readback_scratch, need);
++						if (nb != NULL) {
++							renderer->readback_scratch = nb;
++							renderer->readback_scratch_cap = need;
++						}
++					}
++					if (renderer->readback_scratch != NULL && renderer->readback_scratch_cap >= need) {
 +						glReadPixels(x1, y1, dirty_w, dirty_h,
-+							fmt->gl_format, fmt->gl_type, scratch);
++							fmt->gl_format, fmt->gl_type, renderer->readback_scratch);
 +						for (int32_t i = 0; i < dirty_h; ++i) {
 +							memcpy(dst + (size_t)(y1 + i) * stride + x_off_bytes,
-+								scratch + (size_t)i * row_bytes, row_bytes);
++								renderer->readback_scratch + (size_t)i * row_bytes, row_bytes);
 +						}
-+						free(scratch);
 +					} else {
 +						for (int32_t i = 0; i < dirty_h; ++i) {
 +							glReadPixels(x1, y1 + i, dirty_w, 1, fmt->gl_format, fmt->gl_type,
@@ -114,7 +154,7 @@ index a70ea13..2e7342d 100644
  	ok = true;
  
  out:
-@@ -75,7 +145,27 @@ out:
+@@ -75,7 +163,27 @@ out:
  	return ok;
  }
  
@@ -143,7 +183,7 @@ index a70ea13..2e7342d 100644
  	pixman_region32_t region;
  	pixman_region32_init_rect(&region, box->x, box->y, box->width, box->height);
  
-@@ -90,6 +180,9 @@ static void render(const struct wlr_box *box, const pixman_region32_t *clip, GLi
+@@ -90,6 +198,9 @@ static void render(const struct wlr_box *box, const pixman_region32_t *clip, GLi
  		return;
  	}
  
@@ -153,7 +193,7 @@ index a70ea13..2e7342d 100644
  	glEnableVertexAttribArray(attrib);
  
  	for (int i = 0; i < rects_len;) {
-@@ -247,7 +340,7 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
+@@ -247,7 +358,7 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
  	set_proj_matrix(shader->proj, pass->projection_matrix, &dst_box);
  	set_tex_matrix(shader->tex_proj, options->transform, &src_fbox);
  
@@ -162,7 +202,7 @@ index a70ea13..2e7342d 100644
  
  	glBindTexture(texture->target, 0);
  	pop_gles2_debug(renderer);
-@@ -273,12 +366,13 @@ static void render_pass_add_rect(struct wlr_render_pass *wlr_pass,
+@@ -273,12 +384,13 @@ static void render_pass_add_rect(struct wlr_render_pass *wlr_pass,
  			box.height == wlr_buffer->height) {
  		glClearColor(color->r, color->g, color->b, color->a);
  		glClear(GL_COLOR_BUFFER_BIT);
@@ -178,10 +218,18 @@ index a70ea13..2e7342d 100644
  
  	pop_gles2_debug(renderer);
 diff --git a/render/gles2/renderer.c b/render/gles2/renderer.c
-index e362dae..117d9e7 100644
+index e362dae..318d668 100644
 --- a/render/gles2/renderer.c
 +++ b/render/gles2/renderer.c
-@@ -65,7 +65,9 @@ static void destroy_buffer(struct wlr_gles2_buffer *buffer) {
+@@ -5,6 +5,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include <wayland-server-protocol.h>
+@@ -65,7 +66,9 @@ static void destroy_buffer(struct wlr_gles2_buffer *buffer) {
  
  	pop_gles2_debug(buffer->renderer);
  
@@ -192,7 +240,7 @@ index e362dae..117d9e7 100644
  
  	wlr_egl_restore_context(&prev_ctx);
  
-@@ -95,18 +97,37 @@ GLuint gles2_buffer_get_fbo(struct wlr_gles2_buffer *buffer) {
+@@ -95,18 +98,37 @@ GLuint gles2_buffer_get_fbo(struct wlr_gles2_buffer *buffer) {
  
  	push_gles2_debug(buffer->renderer);
  
@@ -241,7 +289,7 @@ index e362dae..117d9e7 100644
  	GLenum fb_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
  	glBindFramebuffer(GL_FRAMEBUFFER, 0);
  
-@@ -139,14 +160,32 @@ struct wlr_gles2_buffer *gles2_buffer_get_or_create(struct wlr_gles2_renderer *r
+@@ -139,14 +161,32 @@ struct wlr_gles2_buffer *gles2_buffer_get_or_create(struct wlr_gles2_renderer *r
  	buffer->renderer = renderer;
  
  	struct wlr_dmabuf_attributes dmabuf = {0};
@@ -281,7 +329,7 @@ index e362dae..117d9e7 100644
  	}
  
  	wlr_addon_init(&buffer->addon, &wlr_buffer->addons, renderer,
-@@ -168,6 +207,9 @@ static const struct wlr_drm_format_set *gles2_get_texture_formats(
+@@ -168,6 +208,9 @@ static const struct wlr_drm_format_set *gles2_get_texture_formats(
  		struct wlr_renderer *wlr_renderer, uint32_t buffer_caps) {
  	struct wlr_gles2_renderer *renderer = gles2_get_renderer(wlr_renderer);
  	if (buffer_caps & WLR_BUFFER_CAP_DMABUF) {
@@ -291,7 +339,7 @@ index e362dae..117d9e7 100644
  		return wlr_egl_get_dmabuf_texture_formats(renderer->egl);
  	} else if (buffer_caps & WLR_BUFFER_CAP_DATA_PTR) {
  		return &renderer->shm_texture_formats;
-@@ -176,10 +218,47 @@ static const struct wlr_drm_format_set *gles2_get_texture_formats(
+@@ -176,10 +219,47 @@ static const struct wlr_drm_format_set *gles2_get_texture_formats(
  	}
  }
  
@@ -340,7 +388,16 @@ index e362dae..117d9e7 100644
  }
  
  static int gles2_get_drm_fd(struct wlr_renderer *wlr_renderer) {
-@@ -525,7 +604,13 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
+@@ -231,6 +311,8 @@ static void gles2_destroy(struct wlr_renderer *wlr_renderer) {
+ 
+ 	wlr_drm_format_set_finish(&renderer->shm_texture_formats);
+ 
++	free(renderer->readback_scratch);
++
+ 	if (renderer->drm_fd >= 0) {
+ 		close(renderer->drm_fd);
+ 	}
+@@ -525,7 +607,13 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
  	if (renderer == NULL) {
  		return NULL;
  	}
@@ -355,7 +412,15 @@ index e362dae..117d9e7 100644
  	renderer->wlr_renderer.features.output_color_transform = false;
  
  	wl_list_init(&renderer->buffers);
-@@ -541,7 +626,8 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
+@@ -535,13 +623,15 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
+ 	renderer->exts_str = exts_str;
+ 	renderer->drm_fd = -1;
+ 
++	const char *ver_str = (const char *)glGetString(GL_VERSION);
+ 	wlr_log(WLR_INFO, "Creating GLES2 renderer");
+-	wlr_log(WLR_INFO, "Using %s", glGetString(GL_VERSION));
++	wlr_log(WLR_INFO, "Using %s", ver_str ? ver_str : "(null)");
+ 	wlr_log(WLR_INFO, "GL vendor: %s", glGetString(GL_VENDOR));
  	wlr_log(WLR_INFO, "GL renderer: %s", glGetString(GL_RENDERER));
  	wlr_log(WLR_INFO, "Supported GLES2 extensions: %s", exts_str);
  
@@ -365,6 +430,24 @@ index e362dae..117d9e7 100644
  		wlr_log(WLR_ERROR, "EGL_EXT_image_dma_buf_import not supported");
  		free(renderer);
  		return NULL;
+@@ -559,6 +649,9 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
+ 
+ 	renderer->exts.EXT_read_format_bgra =
+ 		check_gl_ext(exts_str, "GL_EXT_read_format_bgra");
++	renderer->exts.NV_pack_subimage =
++		check_gl_ext(exts_str, "GL_NV_pack_subimage") ||
++		(ver_str != NULL && strncmp(ver_str, "OpenGL ES 3.", 12) == 0);
+ 
+ 	renderer->exts.EXT_texture_type_2_10_10_10_REV =
+ 		check_gl_ext(exts_str, "GL_EXT_texture_type_2_10_10_10_REV");
+@@ -707,6 +800,7 @@ error:
+ 
+ 	wlr_egl_unset_current(renderer->egl);
+ 
++	free(renderer->readback_scratch);
+ 	free(renderer);
+ 	return NULL;
+ }
 diff --git a/render/gles2/texture.c b/render/gles2/texture.c
 index 9a967eb..6dea5f4 100644
 --- a/render/gles2/texture.c

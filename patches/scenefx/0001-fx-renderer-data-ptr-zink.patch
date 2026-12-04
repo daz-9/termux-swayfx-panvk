@@ -1,5 +1,5 @@
 diff --git a/include/render/fx_renderer/fx_renderer.h b/include/render/fx_renderer/fx_renderer.h
-index cafd7a5..900c3be 100644
+index cafd7a5..ce6fcb8 100644
 --- a/include/render/fx_renderer/fx_renderer.h
 +++ b/include/render/fx_renderer/fx_renderer.h
 @@ -40,6 +40,9 @@ struct fx_framebuffer {
@@ -21,6 +21,24 @@ index cafd7a5..900c3be 100644
  struct fx_framebuffer *fx_framebuffer_get_or_create(struct fx_renderer *renderer,
  		struct wlr_buffer *wlr_buffer);
  
+@@ -164,6 +169,7 @@ struct fx_renderer {
+ 		bool OES_texture_half_float_linear;
+ 		bool EXT_texture_norm16;
+ 		bool EXT_disjoint_timer_query;
++		bool NV_pack_subimage;
+ 	} exts;
+ 
+ 	struct {
+@@ -206,6 +212,9 @@ struct fx_renderer {
+ 	struct wl_list textures; // fx_texture.link
+ 	struct wl_list offscreen_buffers; // fx_offscreen_buffers.link
+ 
++	unsigned char *readback_scratch;
++	size_t readback_scratch_cap;
++
+ 	TRACY_FN(
+ 		struct tracy_data *tracy_data;
+ 	)
 diff --git a/include/scenefx/render/pass.h b/include/scenefx/render/pass.h
 index 8fe8f37..317a58a 100644
 --- a/include/scenefx/render/pass.h
@@ -241,7 +259,7 @@ index d514b34..b99ddf5 100644
  	wlr_egl_restore_context(&prev_ctx);
  
 diff --git a/render/fx_renderer/fx_pass.c b/render/fx_renderer/fx_pass.c
-index b3b1a13..02fa89c 100644
+index b3b1a13..35b6b0e 100644
 --- a/render/fx_renderer/fx_pass.c
 +++ b/render/fx_renderer/fx_pass.c
 @@ -1,6 +1,7 @@
@@ -260,7 +278,18 @@ index b3b1a13..02fa89c 100644
  #include "render/tracy.h"
  #include "scenefx/render/fx_renderer/fx_offscreen_buffers.h"
  #include "scenefx/render/fx_renderer/fx_renderer.h"
-@@ -151,6 +153,74 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
+@@ -25,6 +27,10 @@
+ 
+ #define MAX_QUADS 86 // 4kb
+ 
++#ifndef GL_PACK_ROW_LENGTH_NV
++#define GL_PACK_ROW_LENGTH_NV 0x0D02
++#endif
++
+ struct fx_render_texture_options fx_render_texture_options_default(
+ 		const struct wlr_render_texture_options *base) {
+ 	struct fx_render_texture_options options = {
+@@ -151,6 +157,88 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
  		glFlush();
  	}
  
@@ -305,21 +334,35 @@ index b3b1a13..02fa89c 100644
 +				glReadPixels(0, y1, wlr_buffer->width, dirty_h,
 +					fmt->gl_format, fmt->gl_type, dst + (size_t)y1 * stride);
 +			} else {
++				uint32_t bpp = pixel_format_info_min_stride(drm_fmt, 1);
 +				uint32_t row_bytes = pixel_format_info_min_stride(drm_fmt, dirty_w);
 +				uint32_t x_off_bytes = pixel_format_info_min_stride(drm_fmt, x1);
 +				if (dirty_h == 1) {
 +					glReadPixels(x1, y1, dirty_w, 1, fmt->gl_format, fmt->gl_type,
 +						dst + (size_t)y1 * stride + x_off_bytes);
++				} else if (renderer->exts.NV_pack_subimage &&
++						bpp > 0 && (stride % bpp) == 0) {
++					glPixelStorei(GL_PACK_ROW_LENGTH_NV, (GLint)(stride / bpp));
++					glReadPixels(x1, y1, dirty_w, dirty_h,
++						fmt->gl_format, fmt->gl_type,
++						dst + (size_t)y1 * stride + x_off_bytes);
++					glPixelStorei(GL_PACK_ROW_LENGTH_NV, 0);
 +				} else {
-+					unsigned char *scratch = malloc((size_t)row_bytes * (size_t)dirty_h);
-+					if (scratch != NULL) {
++					size_t need = (size_t)row_bytes * (size_t)dirty_h;
++					if (need > renderer->readback_scratch_cap) {
++						unsigned char *nb = realloc(renderer->readback_scratch, need);
++						if (nb != NULL) {
++							renderer->readback_scratch = nb;
++							renderer->readback_scratch_cap = need;
++						}
++					}
++					if (renderer->readback_scratch != NULL && renderer->readback_scratch_cap >= need) {
 +						glReadPixels(x1, y1, dirty_w, dirty_h,
-+							fmt->gl_format, fmt->gl_type, scratch);
++							fmt->gl_format, fmt->gl_type, renderer->readback_scratch);
 +						for (int32_t i = 0; i < dirty_h; ++i) {
 +							memcpy(dst + (size_t)(y1 + i) * stride + x_off_bytes,
-+								scratch + (size_t)i * row_bytes, row_bytes);
++								renderer->readback_scratch + (size_t)i * row_bytes, row_bytes);
 +						}
-+						free(scratch);
 +					} else {
 +						for (int32_t i = 0; i < dirty_h; ++i) {
 +							glReadPixels(x1, y1 + i, dirty_w, 1, fmt->gl_format, fmt->gl_type,
@@ -335,7 +378,7 @@ index b3b1a13..02fa89c 100644
  	ok = true;
  
  out:
-@@ -237,7 +307,27 @@ static void stencil_mask_fini(void) {
+@@ -237,7 +325,27 @@ static void stencil_mask_fini(void) {
  	glDisable(GL_STENCIL_TEST);
  }
  
@@ -364,7 +407,7 @@ index b3b1a13..02fa89c 100644
  	pixman_region32_t region;
  	pixman_region32_init_rect(&region, box->x, box->y, box->width, box->height);
  
-@@ -252,6 +342,9 @@ static void render(const struct wlr_box *box, const pixman_region32_t *clip, GLi
+@@ -252,6 +360,9 @@ static void render(const struct wlr_box *box, const pixman_region32_t *clip, GLi
  		return;
  	}
  
@@ -374,7 +417,7 @@ index b3b1a13..02fa89c 100644
  	glEnableVertexAttribArray(attrib);
  
  	for (int i = 0; i < rects_len;) {
-@@ -497,7 +590,7 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass *pass,
+@@ -497,7 +608,7 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass *pass,
  	set_proj_matrix(shader->proj, pass->projection_matrix, &dst_box);
  	set_tex_matrix(shader->tex_proj, options->transform, &src_fbox);
  
@@ -383,7 +426,7 @@ index b3b1a13..02fa89c 100644
  	pixman_region32_fini(&clip_region);
  
  	glBindTexture(texture->target, 0);
-@@ -538,6 +631,7 @@ void fx_render_pass_add_rect(struct fx_gles_render_pass *pass,
+@@ -538,6 +649,7 @@ void fx_render_pass_add_rect(struct fx_gles_render_pass *pass,
  		TRACY_ZONE_TEXT_f("Color RGBA: %f, %f, %f, %f", color->r, color->g, color->b, color->a);
  		glClearColor(color->r, color->g, color->b, color->a);
  		glClear(GL_COLOR_BUFFER_BIT);
@@ -391,7 +434,7 @@ index b3b1a13..02fa89c 100644
  	} else {
  		const struct wlr_box *clipped_region_box = &fx_options->clipped_region.area;
  		const struct fx_corner_fradii *clipped_region_corners = &fx_options->clipped_region.corners;
-@@ -630,7 +724,7 @@ void fx_render_pass_add_rect(struct fx_gles_render_pass *pass,
+@@ -630,7 +742,7 @@ void fx_render_pass_add_rect(struct fx_gles_render_pass *pass,
  			uniform_corner_radii_set(&shader.effects.clip_radius, clipped_region_corners);
  		}
  
@@ -400,7 +443,7 @@ index b3b1a13..02fa89c 100644
  
  		pixman_region32_fini(&clip_region);
  	}
-@@ -746,7 +840,7 @@ void fx_render_pass_add_rounded_rect(struct fx_gles_render_pass *pass,
+@@ -746,7 +858,7 @@ void fx_render_pass_add_rounded_rect(struct fx_gles_render_pass *pass,
  	struct fx_corner_fradii corners = fx_options->corners;
  	uniform_corner_radii_set(&shader.radius, &corners);
  
@@ -409,7 +452,7 @@ index b3b1a13..02fa89c 100644
  	pixman_region32_fini(&clip_region);
  
  	pop_fx_debug(renderer);
-@@ -824,7 +918,7 @@ void fx_render_pass_add_box_shadow(struct fx_gles_render_pass *pass,
+@@ -824,7 +936,7 @@ void fx_render_pass_add_box_shadow(struct fx_gles_render_pass *pass,
  	glUniform2f(renderer->shaders.box_shadow.clip_position, clipped_region_box.x, clipped_region_box.y);
  	glUniform2f(renderer->shaders.box_shadow.clip_size, clipped_region_box.width, clipped_region_box.height);
  
@@ -418,7 +461,7 @@ index b3b1a13..02fa89c 100644
  	pixman_region32_fini(&clip_region);
  
  	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-@@ -916,7 +1010,7 @@ static void render_blur_segments(struct fx_gles_render_pass *pass,
+@@ -916,7 +1028,7 @@ static void render_blur_segments(struct fx_gles_render_pass *pass,
  	set_proj_matrix(shader->proj, pass->projection_matrix, &dst_box);
  	set_tex_matrix(shader->tex_proj, options->transform, &src_fbox);
  
@@ -427,7 +470,7 @@ index b3b1a13..02fa89c 100644
  
  	glBindTexture(texture->target, 0);
  	pop_fx_debug(renderer);
-@@ -981,7 +1075,7 @@ static void render_blur_effects(struct fx_gles_render_pass *pass,
+@@ -981,7 +1093,7 @@ static void render_blur_effects(struct fx_gles_render_pass *pass,
  	set_proj_matrix(shader.proj, pass->projection_matrix, &dst_box);
  	set_tex_matrix(shader.tex_proj, options->transform, &src_fbox);
  
@@ -437,10 +480,18 @@ index b3b1a13..02fa89c 100644
  	glBindTexture(texture->target, 0);
  
 diff --git a/render/fx_renderer/fx_renderer.c b/render/fx_renderer/fx_renderer.c
-index 5e751d4..f104ff3 100644
+index 5e751d4..ad977d7 100644
 --- a/render/fx_renderer/fx_renderer.c
 +++ b/render/fx_renderer/fx_renderer.c
-@@ -56,6 +56,9 @@ static const struct wlr_drm_format_set *fx_get_texture_formats(
+@@ -8,6 +8,7 @@
+ #include <GLES2/gl2.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <unistd.h>
+ #include <wlr/backend.h>
+ #include <wlr/render/allocator.h>
+@@ -56,6 +57,9 @@ static const struct wlr_drm_format_set *fx_get_texture_formats(
  		struct wlr_renderer *wlr_renderer, uint32_t buffer_caps) {
  	struct fx_renderer *renderer = fx_get_renderer(wlr_renderer);
  	if (buffer_caps & WLR_BUFFER_CAP_DMABUF) {
@@ -450,7 +501,7 @@ index 5e751d4..f104ff3 100644
  		return wlr_egl_get_dmabuf_texture_formats(renderer->egl);
  	} else if (buffer_caps & WLR_BUFFER_CAP_DATA_PTR) {
  		return &renderer->shm_texture_formats;
-@@ -64,10 +67,47 @@ static const struct wlr_drm_format_set *fx_get_texture_formats(
+@@ -64,10 +68,47 @@ static const struct wlr_drm_format_set *fx_get_texture_formats(
  	}
  }
  
@@ -499,7 +550,16 @@ index 5e751d4..f104ff3 100644
  }
  
  static int fx_get_drm_fd(struct wlr_renderer *wlr_renderer) {
-@@ -439,7 +479,13 @@ struct wlr_renderer *fx_renderer_create_egl(struct wlr_egl *egl) {
+@@ -132,6 +173,8 @@ static void fx_renderer_destroy(struct wlr_renderer *wlr_renderer) {
+ 
+ 	wlr_drm_format_set_finish(&renderer->shm_texture_formats);
+ 
++	free(renderer->readback_scratch);
++
+ 	if (renderer->drm_fd >= 0) {
+ 		close(renderer->drm_fd);
+ 	}
+@@ -439,7 +482,13 @@ struct wlr_renderer *fx_renderer_create_egl(struct wlr_egl *egl) {
  	if (renderer == NULL) {
  		return NULL;
  	}
@@ -514,7 +574,15 @@ index 5e751d4..f104ff3 100644
  	renderer->wlr_renderer.features.output_color_transform = false;
  
  	wl_list_init(&renderer->buffers);
-@@ -456,7 +502,8 @@ struct wlr_renderer *fx_renderer_create_egl(struct wlr_egl *egl) {
+@@ -450,13 +499,15 @@ struct wlr_renderer *fx_renderer_create_egl(struct wlr_egl *egl) {
+ 	renderer->exts_str = exts_str;
+ 	renderer->drm_fd = -1;
+ 
++	const char *ver_str = (const char *)glGetString(GL_VERSION);
+ 	wlr_log(WLR_INFO, "Creating scenefx FX renderer");
+-	wlr_log(WLR_INFO, "Using %s", glGetString(GL_VERSION));
++	wlr_log(WLR_INFO, "Using %s", ver_str ? ver_str : "(null)");
+ 	wlr_log(WLR_INFO, "GL vendor: %s", glGetString(GL_VENDOR));
  	wlr_log(WLR_INFO, "GL renderer: %s", glGetString(GL_RENDERER));
  	wlr_log(WLR_INFO, "Supported FX extensions: %s", exts_str);
  
@@ -524,6 +592,24 @@ index 5e751d4..f104ff3 100644
  		wlr_log(WLR_ERROR, "EGL_EXT_image_dma_buf_import not supported");
  		free(renderer);
  		return NULL;
+@@ -474,6 +525,9 @@ struct wlr_renderer *fx_renderer_create_egl(struct wlr_egl *egl) {
+ 
+ 	renderer->exts.EXT_read_format_bgra =
+ 		check_gl_ext(exts_str, "GL_EXT_read_format_bgra");
++	renderer->exts.NV_pack_subimage =
++		check_gl_ext(exts_str, "GL_NV_pack_subimage") ||
++		(ver_str != NULL && strncmp(ver_str, "OpenGL ES 3.", 12) == 0);
+ 
+ 	renderer->exts.EXT_texture_type_2_10_10_10_REV =
+ 		check_gl_ext(exts_str, "GL_EXT_texture_type_2_10_10_10_REV");
+@@ -587,6 +641,7 @@ error:
+ 
+ 	wlr_egl_unset_current(renderer->egl);
+ 
++	free(renderer->readback_scratch);
+ 	free(renderer);
+ 	return NULL;
+ }
 diff --git a/render/fx_renderer/fx_texture.c b/render/fx_renderer/fx_texture.c
 index f69f735..14b1a11 100644
 --- a/render/fx_renderer/fx_texture.c
