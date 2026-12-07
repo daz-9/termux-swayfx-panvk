@@ -1,0 +1,394 @@
+diff --git a/include/render/egl.h b/include/render/egl.h
+index 103ab57..97ff2c5 100644
+--- a/include/render/egl.h
++++ b/include/render/egl.h
+@@ -3,6 +3,14 @@
+ 
+ #include <wlr/render/egl.h>
+ 
++#ifndef EGL_NATIVE_BUFFER_ANDROID
++#define EGL_NATIVE_BUFFER_ANDROID 0x3140
++#endif
++
++#ifndef EGL_ANDROID_get_native_client_buffer
++typedef EGLClientBuffer (*PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)(const void *buffer);
++#endif
++
+ struct wlr_egl {
+ 	EGLDisplay display;
+ 	EGLContext context;
+@@ -26,6 +34,7 @@ struct wlr_egl {
+ 		bool KHR_platform_gbm;
+ 		bool EXT_platform_device;
+ 		bool KHR_display_reference;
++		bool ANDROID_image_native_buffer;
+ 	} exts;
+ 
+ 	struct {
+@@ -42,11 +51,13 @@ struct wlr_egl {
+ 		PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;
+ 		PFNEGLDUPNATIVEFENCEFDANDROIDPROC eglDupNativeFenceFDANDROID;
+ 		PFNEGLWAITSYNCKHRPROC eglWaitSyncKHR;
++		PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC eglGetNativeClientBufferANDROID;
+ 	} procs;
+ 
+ 	bool has_modifiers;
+ 	struct wlr_drm_format_set dmabuf_texture_formats;
+ 	struct wlr_drm_format_set dmabuf_render_formats;
++	bool native_egl;
+ };
+ 
+ struct wlr_egl_context {
+@@ -76,6 +87,8 @@ void wlr_egl_destroy(struct wlr_egl *egl);
+ EGLImageKHR wlr_egl_create_image_from_dmabuf(struct wlr_egl *egl,
+ 	struct wlr_dmabuf_attributes *attributes, bool *external_only);
+ 
++EGLImageKHR wlr_egl_create_image_from_ahb(struct wlr_egl *egl, void *ahb);
++
+ /**
+  * Get DMA-BUF formats suitable for sampling usage.
+  */
+diff --git a/include/render/fx_renderer/fx_renderer.h b/include/render/fx_renderer/fx_renderer.h
+index ce6fcb8..86082fe 100644
+--- a/include/render/fx_renderer/fx_renderer.h
++++ b/include/render/fx_renderer/fx_renderer.h
+@@ -41,6 +41,7 @@ struct fx_framebuffer {
+ 	struct wl_list link; // fx_renderer.buffers
+ 	bool external_only;
+ 	bool is_data_ptr;
++	bool is_ahb;
+ 	bool skip_readback;
+ 	uint32_t drm_format;
+ 
+diff --git a/render/egl.c b/render/egl.c
+index ee56e4b..c772ba7 100644
+--- a/render/egl.c
++++ b/render/egl.c
+@@ -192,19 +192,24 @@ static void init_dmabuf_formats(struct wlr_egl *egl) {
+ }
+ 
+ static struct wlr_egl *egl_create(void) {
++	bool native_egl = env_parse_bool("SWAYFX_NATIVE_EGL");
+ 	const char *client_exts_str = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+ 	if (client_exts_str == NULL) {
+-		if (eglGetError() == EGL_BAD_DISPLAY) {
+-			wlr_log(WLR_ERROR, "EGL_EXT_client_extensions not supported");
+-		} else {
+-			wlr_log(WLR_ERROR, "Failed to query EGL client extensions");
++		if (!native_egl) {
++			if (eglGetError() == EGL_BAD_DISPLAY) {
++				wlr_log(WLR_ERROR, "EGL_EXT_client_extensions not supported");
++			} else {
++				wlr_log(WLR_ERROR, "Failed to query EGL client extensions");
++			}
++			return NULL;
+ 		}
+-		return NULL;
++		client_exts_str = "";
+ 	}
+ 
+ 	wlr_log(WLR_INFO, "Supported EGL client extensions: %s", client_exts_str);
+ 
+-	if (!check_egl_ext(client_exts_str, "EGL_EXT_platform_base")) {
++	bool has_platform_base = check_egl_ext(client_exts_str, "EGL_EXT_platform_base");
++	if (!has_platform_base && !native_egl) {
+ 		wlr_log(WLR_ERROR, "EGL_EXT_platform_base not supported");
+ 		return NULL;
+ 	}
+@@ -214,9 +219,12 @@ static struct wlr_egl *egl_create(void) {
+ 		wlr_log_errno(WLR_ERROR, "Allocation failed");
+ 		return NULL;
+ 	}
++	egl->native_egl = native_egl;
+ 
+-	load_egl_proc(&egl->procs.eglGetPlatformDisplayEXT,
+-		"eglGetPlatformDisplayEXT");
++	if (has_platform_base) {
++		load_egl_proc(&egl->procs.eglGetPlatformDisplayEXT,
++			"eglGetPlatformDisplayEXT");
++	}
+ 
+ 	egl->exts.KHR_platform_gbm = check_egl_ext(client_exts_str,
+ 			"EGL_KHR_platform_gbm");
+@@ -282,6 +290,16 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display,
+ 		load_egl_proc(&egl->procs.eglDestroyImageKHR, "eglDestroyImageKHR");
+ 	}
+ 
++	if (egl->exts.KHR_image_base &&
++			check_egl_ext(display_exts_str, "EGL_ANDROID_image_native_buffer")) {
++		egl->procs.eglGetNativeClientBufferANDROID =
++			(PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress(
++				"eglGetNativeClientBufferANDROID");
++		if (egl->procs.eglGetNativeClientBufferANDROID != NULL) {
++			egl->exts.ANDROID_image_native_buffer = true;
++		}
++	}
++
+ 	egl->exts.EXT_image_dma_buf_import =
+ 		check_egl_ext(display_exts_str, "EGL_EXT_image_dma_buf_import");
+ 	if (check_egl_ext(display_exts_str,
+@@ -383,6 +401,68 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display,
+ 	return true;
+ }
+ 
++static bool egl_init_android(struct wlr_egl *egl, bool allow_software) {
++	EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++	if (display == EGL_NO_DISPLAY) {
++		wlr_log(WLR_ERROR, "Failed to get default Android EGL display");
++		return false;
++	}
++
++	if (!egl_init_display(egl, display, allow_software)) {
++		eglTerminate(display);
++		return false;
++	}
++
++	size_t atti = 0;
++	EGLint attribs[7];
++	attribs[atti++] = EGL_CONTEXT_CLIENT_VERSION;
++	attribs[atti++] = 2;
++
++	bool request_high_priority = egl->exts.IMG_context_priority;
++	if (request_high_priority) {
++		attribs[atti++] = EGL_CONTEXT_PRIORITY_LEVEL_IMG;
++		attribs[atti++] = EGL_CONTEXT_PRIORITY_HIGH_IMG;
++	}
++
++	if (egl->exts.EXT_create_context_robustness) {
++		attribs[atti++] = EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT;
++		attribs[atti++] = EGL_LOSE_CONTEXT_ON_RESET_EXT;
++	}
++
++	attribs[atti++] = EGL_NONE;
++	assert(atti <= sizeof(attribs)/sizeof(attribs[0]));
++
++	egl->context = eglCreateContext(egl->display, EGL_NO_CONFIG_KHR,
++		EGL_NO_CONTEXT, attribs);
++	if (egl->context == EGL_NO_CONTEXT) {
++		const EGLint min_attribs[] = {
++			EGL_CONTEXT_CLIENT_VERSION, 2,
++			EGL_NONE,
++		};
++		egl->context = eglCreateContext(egl->display, EGL_NO_CONFIG_KHR,
++			EGL_NO_CONTEXT, min_attribs);
++		if (egl->context == EGL_NO_CONTEXT) {
++			wlr_log(WLR_ERROR, "Failed to create Android EGL context");
++			eglTerminate(egl->display);
++			return false;
++		}
++		request_high_priority = false;
++	}
++
++	if (request_high_priority) {
++		EGLint priority = EGL_CONTEXT_PRIORITY_MEDIUM_IMG;
++		eglQueryContext(egl->display, egl->context,
++			EGL_CONTEXT_PRIORITY_LEVEL_IMG, &priority);
++		if (priority != EGL_CONTEXT_PRIORITY_HIGH_IMG) {
++			wlr_log(WLR_INFO, "Failed to obtain a high priority context");
++		} else {
++			wlr_log(WLR_DEBUG, "Obtained high priority context");
++		}
++	}
++
++	return true;
++}
++
+ static bool egl_init(struct wlr_egl *egl, EGLenum platform,
+ 		void *remote_display, bool allow_software) {
+ 	EGLint display_attribs[3] = {0};
+@@ -571,6 +651,14 @@ struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
+ 		return NULL;
+ 	}
+ 
++	if (egl->native_egl) {
++		if (egl_init_android(egl, allow_software)) {
++			wlr_log(WLR_INFO, "Using Android native EGL (EGL_DEFAULT_DISPLAY)");
++			return egl;
++		}
++		goto error;
++	}
++
+ #ifndef __TERMUX__
+ 	if (egl->exts.EXT_platform_device) {
+ 		/*
+@@ -675,7 +763,7 @@ void wlr_egl_destroy(struct wlr_egl *egl) {
+ 	eglMakeCurrent(egl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+ 	eglDestroyContext(egl->display, egl->context);
+ 
+-	if (egl->exts.KHR_display_reference) {
++	if (egl->exts.KHR_display_reference || egl->native_egl) {
+ 		eglTerminate(egl->display);
+ 	}
+ 
+@@ -843,6 +931,33 @@ EGLImageKHR wlr_egl_create_image_from_dmabuf(struct wlr_egl *egl,
+ 	return image;
+ }
+ 
++EGLImageKHR wlr_egl_create_image_from_ahb(struct wlr_egl *egl, void *ahb) {
++	if (!egl->exts.KHR_image_base || !egl->exts.ANDROID_image_native_buffer ||
++			egl->procs.eglGetNativeClientBufferANDROID == NULL || ahb == NULL) {
++		wlr_log(WLR_ERROR, "Android AHB EGLImage import not available");
++		return EGL_NO_IMAGE_KHR;
++	}
++
++	EGLClientBuffer client_buf = egl->procs.eglGetNativeClientBufferANDROID(ahb);
++	if (client_buf == NULL) {
++		wlr_log(WLR_ERROR, "eglGetNativeClientBufferANDROID failed");
++		return EGL_NO_IMAGE_KHR;
++	}
++
++	static const EGLint attribs[] = {
++		EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
++		EGL_NONE,
++	};
++	EGLImageKHR image = egl->procs.eglCreateImageKHR(egl->display, EGL_NO_CONTEXT,
++		EGL_NATIVE_BUFFER_ANDROID, client_buf, attribs);
++	if (image == EGL_NO_IMAGE_KHR) {
++		wlr_log(WLR_ERROR, "eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID) failed (0x%x)",
++			eglGetError());
++		return EGL_NO_IMAGE_KHR;
++	}
++	return image;
++}
++
+ static int get_egl_dmabuf_formats(struct wlr_egl *egl, EGLint **formats) {
+ 	if (!egl->exts.EXT_image_dma_buf_import) {
+ 		wlr_log(WLR_DEBUG, "DMA-BUF import extension not present");
+diff --git a/render/fx_renderer/fx_framebuffer.c b/render/fx_renderer/fx_framebuffer.c
+index b99ddf5..93805cf 100644
+--- a/render/fx_renderer/fx_framebuffer.c
++++ b/render/fx_renderer/fx_framebuffer.c
+@@ -1,5 +1,9 @@
+ #include <stdlib.h>
++#include <wlr/config.h>
+ #include <wlr/interfaces/wlr_buffer.h>
++#if WLR_HAS_TERMUXGUI_BACKEND
++#include <wlr/backend/termuxgui.h>
++#endif
+ #include <wlr/render/allocator.h>
+ #include <wlr/render/interface.h>
+ #include <wlr/util/log.h>
+@@ -166,6 +170,19 @@ struct fx_framebuffer *fx_framebuffer_get_or_create(struct fx_renderer *renderer
+ 	buffer->renderer = renderer;
+ 
+ 	struct wlr_dmabuf_attributes dmabuf = {0};
++#if WLR_HAS_TERMUXGUI_BACKEND
++	void *ahb = NULL;
++	if (renderer->egl->exts.ANDROID_image_native_buffer &&
++			(ahb = wlr_tgui_buffer_get_ahb(wlr_buffer)) != NULL) {
++		buffer->image = wlr_egl_create_image_from_ahb(renderer->egl, ahb);
++		if (buffer->image == EGL_NO_IMAGE_KHR) {
++			goto error_buffer;
++		}
++		buffer->is_ahb = true;
++		buffer->is_data_ptr = false;
++		buffer->drm_format = wlr_tgui_buffer_get_format(wlr_buffer);
++	} else
++#endif
+ 	if ((renderer->wlr_renderer.render_buffer_caps & WLR_BUFFER_CAP_DMABUF) &&
+ 			wlr_buffer_get_dmabuf(wlr_buffer, &dmabuf)) {
+ 		buffer->image = wlr_egl_create_image_from_dmabuf(renderer->egl,
+diff --git a/render/fx_renderer/fx_pass.c b/render/fx_renderer/fx_pass.c
+index 35b6b0e..2915365 100644
+--- a/render/fx_renderer/fx_pass.c
++++ b/render/fx_renderer/fx_pass.c
+@@ -6,7 +6,11 @@
+ #include <pixman.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <wlr/config.h>
+ #include <wlr/render/allocator.h>
++#if WLR_HAS_TERMUXGUI_BACKEND
++#include <wlr/backend/termuxgui.h>
++#endif
+ #include <wlr/render/drm_syncobj.h>
+ #include <wlr/util/transform.h>
+ #include <wlr/util/log.h>
+@@ -154,7 +158,25 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
+ 			goto out;
+ 		}
+ 	} else {
+-		glFlush();
++#if WLR_HAS_TERMUXGUI_BACKEND
++		if (pass->buffer->is_ahb) {
++			EGLSyncKHR sync = wlr_egl_create_sync(renderer->egl, -1);
++			glFlush();
++			int fence_fd = -1;
++			if (sync != EGL_NO_SYNC_KHR) {
++				fence_fd = wlr_egl_dup_fence_fd(renderer->egl, sync);
++				wlr_egl_destroy_sync(renderer->egl, sync);
++			}
++			if (fence_fd >= 0) {
++				wlr_tgui_buffer_set_acquire_fence(pass->buffer->buffer, fence_fd);
++			} else {
++				glFinish();
++			}
++		} else
++#endif
++		{
++			glFlush();
++		}
+ 	}
+ 
+ 	if (pass->buffer->is_data_ptr && !pass->buffer->skip_readback && pass->has_dirty) {
+diff --git a/render/fx_renderer/fx_texture.c b/render/fx_renderer/fx_texture.c
+index 14b1a11..ecf9dbb 100644
+--- a/render/fx_renderer/fx_texture.c
++++ b/render/fx_renderer/fx_texture.c
+@@ -422,6 +422,34 @@ struct wlr_texture *fx_texture_from_buffer(struct wlr_renderer *wlr_renderer,
+ 		wlr_buffer_lock(texture->buffer->buffer);
+ 		return &texture->wlr_texture;
+ 	}
++	if (fx_fb != NULL && fx_fb->is_ahb && fx_fb->image != EGL_NO_IMAGE_KHR &&
++			renderer->procs.glEGLImageTargetTexture2DOES != NULL) {
++		struct fx_texture *texture =
++			fx_texture_create(renderer, buffer->width, buffer->height);
++		if (texture == NULL) {
++			return NULL;
++		}
++		struct wlr_egl_context prev_ctx;
++		wlr_egl_make_current(renderer->egl, &prev_ctx);
++		push_fx_debug(texture->fx_renderer);
++		if (!fx_fb->tex) {
++			glGenTextures(1, &fx_fb->tex);
++			glBindTexture(GL_TEXTURE_2D, fx_fb->tex);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++			renderer->procs.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, fx_fb->image);
++			glBindTexture(GL_TEXTURE_2D, 0);
++		}
++		pop_fx_debug(texture->fx_renderer);
++		wlr_egl_restore_context(&prev_ctx);
++		texture->target = GL_TEXTURE_2D;
++		texture->buffer = fx_fb;
++		texture->drm_format = DRM_FORMAT_INVALID;
++		texture->has_alpha = pixel_format_has_alpha(fx_fb->drm_format);
++		texture->tex = fx_fb->tex;
++		wlr_buffer_lock(texture->buffer->buffer);
++		return &texture->wlr_texture;
++	}
+ 
+ 	void *data;
+ 	uint32_t format;
+diff --git a/render/fx_renderer/shaders/quad.frag b/render/fx_renderer/shaders/quad.frag
+index 12d5c41..0aabf88 100644
+--- a/render/fx_renderer/shaders/quad.frag
++++ b/render/fx_renderer/shaders/quad.frag
+@@ -1,5 +1,5 @@
+ #if !defined(SHADER_PREAMBLE)
+-#error "Missing shader preamble"
++#error Missing shader preamble
+ #endif
+ 
+ #if MAX_GRADIENT_COLORS > 0
+diff --git a/render/fx_renderer/shaders/quad_round.frag b/render/fx_renderer/shaders/quad_round.frag
+index 1500206..3128819 100644
+--- a/render/fx_renderer/shaders/quad_round.frag
++++ b/render/fx_renderer/shaders/quad_round.frag
+@@ -1,5 +1,5 @@
+ #if !defined(SHADER_PREAMBLE)
+-#error "Missing shader preamble"
++#error Missing shader preamble
+ #endif
+ 
+ #if MAX_GRADIENT_COLORS > 0

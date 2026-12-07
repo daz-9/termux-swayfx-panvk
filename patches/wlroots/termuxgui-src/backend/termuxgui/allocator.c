@@ -10,6 +10,7 @@
 #include "backend/termuxgui.h"
 #include "render/drm_format_set.h"
 #include "render/pixel_format.h"
+#include "util/env.h"
 
 static const struct wlr_buffer_impl buffer_impl;
 static const struct wlr_allocator_interface allocator_impl;
@@ -34,6 +35,10 @@ static void buffer_destroy(struct wlr_buffer *wlr_buffer) {
     }
 
     wlr_dmabuf_attributes_finish(&buffer->dmabuf);
+    if (buffer->acquire_fence_fd >= 0) {
+        close(buffer->acquire_fence_fd);
+        buffer->acquire_fence_fd = -1;
+    }
     tgui_hardware_buffer_destroy(buffer->conn, &buffer->buffer);
     dlclose(buffer->dlhandle);
     free(buffer);
@@ -42,8 +47,41 @@ static void buffer_destroy(struct wlr_buffer *wlr_buffer) {
 static bool buffer_get_dmabuf(struct wlr_buffer *wlr_buffer,
                               struct wlr_dmabuf_attributes *dmabuf) {
     struct wlr_tgui_buffer *buffer = tgui_buffer_from_buffer(wlr_buffer);
+    if (buffer->dmabuf.n_planes == 0) {
+        return false;
+    }
     memcpy(dmabuf, &buffer->dmabuf, sizeof(*dmabuf));
     return true;
+}
+
+void *wlr_tgui_buffer_get_ahb(struct wlr_buffer *wlr_buffer) {
+    if (wlr_buffer == NULL || wlr_buffer->impl != &buffer_impl) {
+        return NULL;
+    }
+    struct wlr_tgui_buffer *buffer = tgui_buffer_from_buffer(wlr_buffer);
+    return buffer->buffer.buffer;
+}
+
+uint32_t wlr_tgui_buffer_get_format(struct wlr_buffer *wlr_buffer) {
+    if (wlr_buffer == NULL || wlr_buffer->impl != &buffer_impl) {
+        return 0;
+    }
+    struct wlr_tgui_buffer *buffer = tgui_buffer_from_buffer(wlr_buffer);
+    return buffer->format;
+}
+
+void wlr_tgui_buffer_set_acquire_fence(struct wlr_buffer *wlr_buffer, int fence_fd) {
+    if (wlr_buffer == NULL || wlr_buffer->impl != &buffer_impl) {
+        if (fence_fd >= 0) {
+            close(fence_fd);
+        }
+        return;
+    }
+    struct wlr_tgui_buffer *buffer = tgui_buffer_from_buffer(wlr_buffer);
+    if (buffer->acquire_fence_fd >= 0) {
+        close(buffer->acquire_fence_fd);
+    }
+    buffer->acquire_fence_fd = fence_fd;
 }
 
 static bool begin_data_ptr_access(struct wlr_buffer *wlr_buffer,
@@ -130,6 +168,7 @@ static struct wlr_buffer *allocator_create_buffer(struct wlr_allocator *wlr_allo
     if (buffer == NULL) {
         return NULL;
     }
+    buffer->acquire_fence_fd = -1;
     wlr_buffer_init(&buffer->wlr_buffer, &buffer_impl, width, height);
 
     if (!tgui_buffer_ahb_func_load(buffer)) {
@@ -137,9 +176,23 @@ static struct wlr_buffer *allocator_create_buffer(struct wlr_allocator *wlr_allo
         return NULL;
     }
 
-    tgui_err ret = tgui_hardware_buffer_create(
-        alloc->conn, &buffer->buffer, TGUI_HARDWARE_BUFFER_FORMAT_RGBA8888, width, height,
-        TGUI_HARDWARE_BUFFER_CPU_OFTEN, TGUI_HARDWARE_BUFFER_CPU_OFTEN);
+    bool native_egl = env_parse_bool("SWAYFX_NATIVE_EGL");
+    tgui_err ret = TGUI_ERR_EXCEPTION;
+    if (native_egl) {
+        ret = tgui_hardware_buffer_create(
+            alloc->conn, &buffer->buffer, TGUI_HARDWARE_BUFFER_FORMAT_RGBA8888, width, height,
+            TGUI_HARDWARE_BUFFER_CPU_NEVER, TGUI_HARDWARE_BUFFER_CPU_NEVER);
+        if (ret != TGUI_ERR_OK) {
+            wlr_log(WLR_INFO,
+                    "tgui_hardware_buffer_create(CPU_NEVER) failed (%s), falling back to CPU_OFTEN",
+                    TGUI_ERR_TO_STR(ret));
+        }
+    }
+    if (!native_egl || ret != TGUI_ERR_OK) {
+        ret = tgui_hardware_buffer_create(
+            alloc->conn, &buffer->buffer, TGUI_HARDWARE_BUFFER_FORMAT_RGBA8888, width, height,
+            TGUI_HARDWARE_BUFFER_CPU_OFTEN, TGUI_HARDWARE_BUFFER_CPU_OFTEN);
+    }
     if (ret != TGUI_ERR_OK) {
         wlr_log(WLR_ERROR, "Failed to create tgui_hardware_buffer");
         goto fail;
@@ -161,22 +214,24 @@ static struct wlr_buffer *allocator_create_buffer(struct wlr_allocator *wlr_allo
     }
 
     if (fd < 0) {
-        wlr_log(WLR_ERROR, "Failed to get dmabuf");
-        tgui_hardware_buffer_destroy(alloc->conn, &buffer->buffer);
-        goto fail;
+        if (!native_egl) {
+            wlr_log(WLR_ERROR, "Failed to get dmabuf");
+            tgui_hardware_buffer_destroy(alloc->conn, &buffer->buffer);
+            goto fail;
+        }
+        buffer->dmabuf.n_planes = 0;
+    } else {
+        buffer->dmabuf = (struct wlr_dmabuf_attributes) {
+            .width = buffer->desc.stride,
+            .height = buffer->desc.height,
+            .n_planes = 1,
+            .format = format->format,
+            .modifier = DRM_FORMAT_MOD_LINEAR,
+            .offset[0] = 0,
+            .stride[0] = buffer->desc.stride * 4,
+            .fd[0] = fd,
+        };
     }
-
-    buffer->dmabuf = (struct wlr_dmabuf_attributes) {
-        .width = buffer->desc.stride,
-        .height = buffer->desc.height,
-        .n_planes = 1,
-        .format = format->format,
-        .modifier = DRM_FORMAT_MOD_LINEAR,
-        .offset[0] = 0,
-        .stride[0] = buffer->desc.stride * 4,
-        .fd[0] = fd,
-
-    };
 
     buffer->format = format->format;
     buffer->conn = alloc->conn;

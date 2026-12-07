@@ -111,4 +111,10 @@ install -m 0755 "$SWAYFX_SRC/build/sway/sway" "$LOCAL_PREFIX/bin/swayfx"
 install -m 0755 "$REPO_ROOT/bin/gpu" "$LOCAL_PREFIX/bin/gpu"
 patchelf --set-rpath "$LOCAL_PREFIX/lib:$PREFIX_DIR/lib" "$LOCAL_PREFIX/bin/swayfx"
 
+if [ -r /system/lib64/libEGL.so ] && [ -r /system/lib64/libGLESv2.so ]; then
+  mkdir -p "$LOCAL_PREFIX/lib/android-egl"
+  ln -sf /system/lib64/libEGL.so "$LOCAL_PREFIX/lib/android-egl/libEGL.so.1"
+  ln -sf /system/lib64/libGLESv2.so "$LOCAL_PREFIX/lib/android-egl/libGLESv2.so.2"
+fi
+
 echo "[+] Installed patched libwlroots-0.20.so, libscenefx-0.5.so, $LOCAL_PREFIX/bin/swayfx, and $LOCAL_PREFIX/bin/gpu"

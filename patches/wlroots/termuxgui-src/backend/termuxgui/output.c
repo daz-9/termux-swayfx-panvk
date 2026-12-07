@@ -1,5 +1,7 @@
 #include <assert.h>
 #include <drm_fourcc.h>
+#include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
@@ -110,6 +112,8 @@ static void output_create_tgui_surface(struct wlr_tgui_output *output) {
             TGUI_MISMATCH_STICK_TOPLEFT, TGUI_MISMATCH_STICK_TOPLEFT, 0);
     TRY_LOG(tgui_send_touch_event, output->backend->conn, output->activity, output->surface,
             true);
+    TRY_LOG(tgui_send_focus_change_event, output->backend->conn, output->activity, output->surface,
+            true);
     TRY_LOG(tgui_focus, output->backend->conn, output->activity, output->surface, false);
 }
 
@@ -123,6 +127,15 @@ int handle_activity_event(tgui_event *e, struct wlr_tgui_output *output) {
     case TGUI_EVENT_START:
     case TGUI_EVENT_RESUME: {
         output->foreground = true;
+        if (output->surface != 0) {
+            TRY_LOG(tgui_focus, output->backend->conn, output->activity, output->surface, false);
+        }
+        break;
+    }
+    case TGUI_EVENT_FOCUS: {
+        if (!e->focus.focus && output->foreground && output->surface != 0) {
+            TRY_LOG(tgui_focus, output->backend->conn, output->activity, output->surface, false);
+        }
         break;
     }
     case TGUI_EVENT_PAUSE: {
@@ -135,7 +148,9 @@ int handle_activity_event(tgui_event *e, struct wlr_tgui_output *output) {
     }
     case TGUI_EVENT_KEY: {
         if (e->key.code == 4 /* back */) {
-            tgui_focus(output->backend->conn, output->activity, output->surface, true);
+            if (e->key.down) {
+                tgui_focus(output->backend->conn, output->activity, output->surface, true);
+            }
         } else {
             handle_keyboard_event(e, output, time_ms);
         }
@@ -161,6 +176,7 @@ int handle_activity_event(tgui_event *e, struct wlr_tgui_output *output) {
         };
         wl_signal_emit_mutable(&output->backend->pointer.events.motion_absolute, &ev);
         wl_signal_emit_mutable(&output->backend->pointer.events.frame, &output->backend->pointer);
+        TRY_LOG(tgui_focus, output->backend->conn, output->activity, output->surface, false);
         break;
     }
     case TGUI_EVENT_FRAME_COMPLETE: {
@@ -198,6 +214,20 @@ static void *present_queue_thread(void *data) {
         if (!output->present_thread_run) {
             wlr_queue_push(&output->idle_queue, &buffer->link);
             break;
+        }
+
+        int fence_fd = buffer->acquire_fence_fd;
+        buffer->acquire_fence_fd = -1;
+        if (fence_fd >= 0) {
+            struct pollfd pfd = { .fd = fence_fd, .events = POLLIN };
+            int pr;
+            do {
+                pr = poll(&pfd, 1, 1000);
+            } while (pr < 0 && errno == EINTR);
+            if (pr <= 0) {
+                wlr_log(WLR_ERROR, "Acquire fence poll failed/timed out (pr=%d errno=%d)", pr, errno);
+            }
+            close(fence_fd);
         }
 
         if (output->foreground) {
@@ -283,6 +313,12 @@ struct wlr_output *wlr_tgui_output_create(struct wlr_backend *wlr_backend) {
     char name[64];
     snprintf(name, sizeof(name), "TGUI-%zu", output_num);
     wlr_output_set_name(wlr_output, name);
+    if (backend->touch.output_name == NULL) {
+        backend->touch.output_name = strdup(name);
+    }
+    if (backend->pointer.output_name == NULL) {
+        backend->pointer.output_name = strdup(name);
+    }
     tgui_activity_set_task_description(output->backend->conn, output->activity, NULL, 0, name);
 
     char description[128];

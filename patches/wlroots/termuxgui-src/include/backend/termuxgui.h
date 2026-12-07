@@ -12,6 +12,7 @@
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_output.h>
 #include <wlr/interfaces/wlr_pointer.h>
+#include <wlr/interfaces/wlr_touch.h>
 #include <wlr/render/allocator.h>
 #include <wlr/types/wlr_output_layer.h>
 #include <wlr/util/log.h>
@@ -120,6 +121,7 @@ struct wlr_tgui_backend {
     struct wlr_allocator *allocator;
 
     struct wlr_pointer pointer;
+    struct wlr_touch touch;
     struct wlr_keyboard keyboard;
 
     size_t requested_outputs;
@@ -132,6 +134,10 @@ struct wlr_tgui_backend {
     int tgui_event_fd;
     pthread_t tgui_event_thread;
     struct wl_event_source *tgui_event_source;
+
+    int evdev_fd;
+    struct wl_event_source *evdev_source;
+    char evdev_sock_path[108];
 };
 
 struct wlr_tgui_allocator {
@@ -149,6 +155,7 @@ struct wlr_tgui_buffer {
     AHardwareBuffer_Desc desc;
     struct wl_list link;
     struct wlr_dmabuf_attributes dmabuf;
+    int acquire_fence_fd;
 
     void *dlhandle;
     int (*lock)(AHardwareBuffer *buffer,

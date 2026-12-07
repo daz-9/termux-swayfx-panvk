@@ -1,11 +1,17 @@
 #include <android/keycodes.h>
 #include <linux/input-event-codes.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include "backend/termuxgui.h"
 
 static void
 send_pointer_position(struct wlr_tgui_output *output, double x, double y, uint32_t time_ms) {
+    if (output->wlr_output.transform == WL_OUTPUT_TRANSFORM_FLIPPED_180) {
+        y = 1.0 - y;
+    }
     struct wlr_pointer_motion_absolute_event ev = {
         .pointer = &output->backend->pointer,
         .time_msec = time_ms,
@@ -60,10 +66,116 @@ static void move_cursor(struct wlr_tgui_output *output, double dx, double dy, ui
     send_pointer_position(output, output->cursor_x, output->cursor_y, time_ms);
 }
 
-void handle_touch_event(tgui_event *e, struct wlr_tgui_output *output, uint64_t time_ms) {
+static double clamp01(double v) {
+    if (v < 0.0) {
+        return 0.0;
+    }
+    if (v > 1.0) {
+        return 1.0;
+    }
+    return v;
+}
+
+static double map_touch_y(const struct wlr_tgui_output *output, int py) {
+    double y = clamp01((double) py / output->wlr_output.height);
+    if (output->wlr_output.transform == WL_OUTPUT_TRANSFORM_FLIPPED_180) {
+        y = 1.0 - y;
+    }
+    return y;
+}
+
+static bool tgui_use_mouse_mode(void) {
+    const char *mode = getenv("SWAYFX_TGUI_TOUCH_MODE");
+    if (mode == NULL) {
+        return false;
+    }
+    return strcasecmp(mode, "mouse") == 0 ||
+           strcasecmp(mode, "touchpad") == 0 ||
+           strcasecmp(mode, "pointer") == 0;
+}
+
+static void handle_touch_event_direct(tgui_event *e, struct wlr_tgui_output *output, uint64_t time_ms) {
+    if (e->touch.pointers == NULL || e->touch.events == 0 || e->touch.num_pointers == 0 ||
+        output->wlr_output.width <= 0 || output->wlr_output.height <= 0) {
+        return;
+    }
+
+    switch (e->touch.action) {
+    case TGUI_TOUCH_DOWN:
+    case TGUI_TOUCH_POINTER_DOWN: {
+        uint32_t idx = e->touch.index < e->touch.num_pointers ? e->touch.index : 0;
+        tgui_touch_pointer *p = &e->touch.pointers[0][idx];
+        struct wlr_touch_down_event ev = {
+            .touch = &output->backend->touch,
+            .time_msec = time_ms,
+            .touch_id = p->id,
+            .x = clamp01((double) p->x / output->wlr_output.width),
+            .y = map_touch_y(output, p->y),
+        };
+        wl_signal_emit_mutable(&output->backend->touch.events.down, &ev);
+        wl_signal_emit_mutable(&output->backend->touch.events.frame, NULL);
+        break;
+    }
+    case TGUI_TOUCH_UP:
+    case TGUI_TOUCH_POINTER_UP: {
+        uint32_t idx = e->touch.index < e->touch.num_pointers ? e->touch.index : 0;
+        tgui_touch_pointer *p = &e->touch.pointers[0][idx];
+        struct wlr_touch_up_event ev = {
+            .touch = &output->backend->touch,
+            .time_msec = time_ms,
+            .touch_id = p->id,
+        };
+        wl_signal_emit_mutable(&output->backend->touch.events.up, &ev);
+        wl_signal_emit_mutable(&output->backend->touch.events.frame, NULL);
+        break;
+    }
+    case TGUI_TOUCH_MOVE: {
+        for (uint32_t ev_i = 0; ev_i < e->touch.events; ev_i++) {
+            if (e->touch.pointers[ev_i] == NULL) {
+                continue;
+            }
+            for (uint32_t i = 0; i < e->touch.num_pointers; i++) {
+                tgui_touch_pointer *p = &e->touch.pointers[ev_i][i];
+                struct wlr_touch_motion_event ev = {
+                    .touch = &output->backend->touch,
+                    .time_msec = time_ms,
+                    .touch_id = p->id,
+                    .x = clamp01((double) p->x / output->wlr_output.width),
+                    .y = map_touch_y(output, p->y),
+                };
+                wl_signal_emit_mutable(&output->backend->touch.events.motion, &ev);
+            }
+            wl_signal_emit_mutable(&output->backend->touch.events.frame, NULL);
+        }
+        break;
+    }
+    case TGUI_TOUCH_CANCEL: {
+        for (uint32_t i = 0; i < e->touch.num_pointers; i++) {
+            tgui_touch_pointer *p = &e->touch.pointers[0][i];
+            struct wlr_touch_cancel_event ev = {
+                .touch = &output->backend->touch,
+                .time_msec = time_ms,
+                .touch_id = p->id,
+            };
+            wl_signal_emit_mutable(&output->backend->touch.events.cancel, &ev);
+        }
+        wl_signal_emit_mutable(&output->backend->touch.events.frame, NULL);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void handle_touch_event_mouse(tgui_event *e, struct wlr_tgui_output *output, uint64_t time_ms) {
+    if (e->touch.pointers == NULL || e->touch.events == 0 || e->touch.num_pointers == 0 ||
+        output->wlr_output.width <= 0 || output->wlr_output.height <= 0) {
+        return;
+    }
     switch (e->touch.action) {
     case TGUI_TOUCH_DOWN: {
-        tgui_touch_pointer *p = &e->touch.pointers[e->touch.index][0];
+        uint32_t idx = e->touch.index < e->touch.num_pointers ? e->touch.index : 0;
+        tgui_touch_pointer *p = &e->touch.pointers[0][idx];
         memset(&output->touch_pointer, 0, sizeof(output->touch_pointer));
         output->touch_pointer.id = p->id;
         output->touch_pointer.max = 0;
@@ -74,7 +186,8 @@ void handle_touch_event(tgui_event *e, struct wlr_tgui_output *output, uint64_t 
     }
     case TGUI_TOUCH_UP:
     case TGUI_TOUCH_POINTER_UP: {
-        tgui_touch_pointer *p = &e->touch.pointers[e->touch.index][0];
+        uint32_t idx = e->touch.index < e->touch.num_pointers ? e->touch.index : 0;
+        tgui_touch_pointer *p = &e->touch.pointers[0][idx];
         if (p->id == output->touch_pointer.id) {
             if (time_ms - output->touch_pointer.time_ms < 200 &&
                 output->touch_pointer.down == false && output->touch_pointer.moved == false) {
@@ -140,6 +253,14 @@ void handle_touch_event(tgui_event *e, struct wlr_tgui_output *output, uint64_t 
     }
 }
 
+void handle_touch_event(tgui_event *e, struct wlr_tgui_output *output, uint64_t time_ms) {
+    if (tgui_use_mouse_mode()) {
+        handle_touch_event_mouse(e, output, time_ms);
+    } else {
+        handle_touch_event_direct(e, output, time_ms);
+    }
+}
+
 static const struct {
     uint32_t android, linux, wlr_mod;
 } keymap[] = {
@@ -182,7 +303,62 @@ static const struct {
     { AKEYCODE_ENTER, KEY_ENTER },
     { AKEYCODE_SPACE, KEY_SPACE },
     { AKEYCODE_DEL, KEY_BACKSPACE },
+    { AKEYCODE_FORWARD_DEL, KEY_DELETE },
+    { AKEYCODE_ESCAPE, KEY_ESC },
+    { AKEYCODE_TAB, KEY_TAB },
+    { AKEYCODE_INSERT, KEY_INSERT },
+    { AKEYCODE_MOVE_HOME, KEY_HOME },
+    { AKEYCODE_MOVE_END, KEY_END },
+    { AKEYCODE_PAGE_UP, KEY_PAGEUP },
+    { AKEYCODE_PAGE_DOWN, KEY_PAGEDOWN },
+    { AKEYCODE_DPAD_UP, KEY_UP },
+    { AKEYCODE_DPAD_DOWN, KEY_DOWN },
+    { AKEYCODE_DPAD_LEFT, KEY_LEFT },
+    { AKEYCODE_DPAD_RIGHT, KEY_RIGHT },
     { AKEYCODE_SHIFT_LEFT, KEY_LEFTSHIFT },
+    { AKEYCODE_SHIFT_RIGHT, KEY_RIGHTSHIFT },
+    { AKEYCODE_CTRL_LEFT, KEY_LEFTCTRL },
+    { AKEYCODE_CTRL_RIGHT, KEY_RIGHTCTRL },
+    { AKEYCODE_ALT_LEFT, KEY_LEFTALT },
+    { AKEYCODE_ALT_RIGHT, KEY_RIGHTALT },
+    { AKEYCODE_META_LEFT, KEY_LEFTMETA },
+    { AKEYCODE_META_RIGHT, KEY_RIGHTMETA },
+    { AKEYCODE_CAPS_LOCK, KEY_CAPSLOCK },
+    { AKEYCODE_NUM_LOCK, KEY_NUMLOCK },
+    { AKEYCODE_SCROLL_LOCK, KEY_SCROLLLOCK },
+    { AKEYCODE_SYSRQ, KEY_SYSRQ },
+    { AKEYCODE_BREAK, KEY_PAUSE },
+    { AKEYCODE_MENU, KEY_MENU },
+    { AKEYCODE_F1, KEY_F1 },
+    { AKEYCODE_F2, KEY_F2 },
+    { AKEYCODE_F3, KEY_F3 },
+    { AKEYCODE_F4, KEY_F4 },
+    { AKEYCODE_F5, KEY_F5 },
+    { AKEYCODE_F6, KEY_F6 },
+    { AKEYCODE_F7, KEY_F7 },
+    { AKEYCODE_F8, KEY_F8 },
+    { AKEYCODE_F9, KEY_F9 },
+    { AKEYCODE_F10, KEY_F10 },
+    { AKEYCODE_F11, KEY_F11 },
+    { AKEYCODE_F12, KEY_F12 },
+    { AKEYCODE_NUMPAD_0, KEY_KP0 },
+    { AKEYCODE_NUMPAD_1, KEY_KP1 },
+    { AKEYCODE_NUMPAD_2, KEY_KP2 },
+    { AKEYCODE_NUMPAD_3, KEY_KP3 },
+    { AKEYCODE_NUMPAD_4, KEY_KP4 },
+    { AKEYCODE_NUMPAD_5, KEY_KP5 },
+    { AKEYCODE_NUMPAD_6, KEY_KP6 },
+    { AKEYCODE_NUMPAD_7, KEY_KP7 },
+    { AKEYCODE_NUMPAD_8, KEY_KP8 },
+    { AKEYCODE_NUMPAD_9, KEY_KP9 },
+    { AKEYCODE_NUMPAD_ENTER, KEY_KPENTER },
+    { AKEYCODE_NUMPAD_ADD, KEY_KPPLUS },
+    { AKEYCODE_NUMPAD_SUBTRACT, KEY_KPMINUS },
+    { AKEYCODE_NUMPAD_MULTIPLY, KEY_KPASTERISK },
+    { AKEYCODE_NUMPAD_DIVIDE, KEY_KPSLASH },
+    { AKEYCODE_NUMPAD_DOT, KEY_KPDOT },
+    { AKEYCODE_NUMPAD_EQUALS, KEY_KPEQUAL },
+    { AKEYCODE_NUMPAD_COMMA, KEY_KPCOMMA },
     { AKEYCODE_COMMA, KEY_COMMA },
     { AKEYCODE_PERIOD, KEY_DOT },
     { AKEYCODE_MINUS, KEY_MINUS },
@@ -212,30 +388,66 @@ static bool get_keycode_and_modifier(uint32_t code, uint32_t *keycode, uint32_t 
     return false;
 }
 
-void handle_keyboard_event(tgui_event *e, struct wlr_tgui_output *output, uint64_t time_ms) {
-    uint32_t keycode, modifiers;
+static bool is_modifier_keycode(uint32_t linux_key) {
+    switch (linux_key) {
+    case KEY_LEFTSHIFT:
+    case KEY_RIGHTSHIFT:
+    case KEY_LEFTCTRL:
+    case KEY_RIGHTCTRL:
+    case KEY_LEFTALT:
+    case KEY_RIGHTALT:
+    case KEY_LEFTMETA:
+    case KEY_RIGHTMETA:
+    case KEY_CAPSLOCK:
+    case KEY_NUMLOCK:
+    case KEY_SCROLLLOCK:
+        return true;
+    default:
+        return false;
+    }
+}
 
-    if (!get_keycode_and_modifier(e->key.code, &keycode, &modifiers)) {
-        wlr_log(WLR_ERROR, "Unhandled keycode %d %c", e->key.code, e->key.codePoint);
+void handle_keyboard_event(tgui_event *e, struct wlr_tgui_output *output, uint64_t time_ms) {
+    uint32_t keycode = 0, keymap_mod = 0;
+
+    wlr_log(WLR_DEBUG, "tgui key: code=%u cp=%u mod=0x%x down=%d",
+            e->key.code, e->key.codePoint, e->key.mod, e->key.down);
+
+    if (!get_keycode_and_modifier(e->key.code, &keycode, &keymap_mod)) {
+        wlr_log(WLR_ERROR, "Unhandled keycode %u cp=%u", e->key.code, e->key.codePoint);
         return;
     }
 
-    if (e->key.mod & (TGUI_MOD_LSHIFT | TGUI_MOD_RSHIFT))
-        modifiers |= WLR_MODIFIER_SHIFT;
-    if (e->key.mod & (TGUI_MOD_LCTRL | TGUI_MOD_RCTRL))
-        modifiers |= WLR_MODIFIER_CTRL;
-    if (e->key.mod & TGUI_MOD_ALT)
-        modifiers |= WLR_MODIFIER_ALT;
-
-    xkb_layout_index_t group =
-        xkb_state_key_get_layout(output->backend->keyboard.xkb_state, keycode + 8);
-    wlr_keyboard_notify_modifiers(&output->backend->keyboard, modifiers, 0, 0, group);
-
+    struct wlr_keyboard *kb = &output->backend->keyboard;
     struct wlr_keyboard_key_event key = {
         .time_msec = time_ms,
         .keycode = keycode,
         .state = e->key.down ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED,
         .update_state = true,
     };
-    wlr_keyboard_notify_key(&output->backend->keyboard, &key);
+
+    if (is_modifier_keycode(keycode)) {
+        wlr_keyboard_notify_key(kb, &key);
+        return;
+    }
+
+    uint32_t modifiers = keymap_mod | (kb->modifiers.depressed & WLR_MODIFIER_LOGO);
+    if (e->key.mod & (TGUI_MOD_LSHIFT | TGUI_MOD_RSHIFT))
+        modifiers |= WLR_MODIFIER_SHIFT;
+    if (e->key.mod & (TGUI_MOD_LCTRL | TGUI_MOD_RCTRL))
+        modifiers |= WLR_MODIFIER_CTRL;
+    if (e->key.mod & TGUI_MOD_ALT)
+        modifiers |= WLR_MODIFIER_ALT;
+    if (e->key.mod & TGUI_MOD_ALT_GR)
+        modifiers |= WLR_MODIFIER_MOD5;
+
+    xkb_layout_index_t group = kb->xkb_state
+        ? xkb_state_key_get_layout(kb->xkb_state, keycode + 8)
+        : 0;
+    if (modifiers != kb->modifiers.depressed || group != kb->modifiers.group) {
+        wlr_keyboard_notify_modifiers(kb, modifiers, kb->modifiers.latched,
+                                      kb->modifiers.locked, group);
+    }
+
+    wlr_keyboard_notify_key(kb, &key);
 }
