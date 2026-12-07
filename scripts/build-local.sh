@@ -109,6 +109,7 @@ meson setup "$SWAYFX_SRC/build" "$SWAYFX_SRC" \
 ninja -C "$SWAYFX_SRC/build" sway/sway
 install -m 0755 "$SWAYFX_SRC/build/sway/sway" "$LOCAL_PREFIX/bin/swayfx"
 install -m 0755 "$REPO_ROOT/bin/gpu" "$LOCAL_PREFIX/bin/gpu"
+install -m 0755 "$REPO_ROOT/bin/virgl-angle" "$LOCAL_PREFIX/bin/virgl-angle"
 patchelf --set-rpath "$LOCAL_PREFIX/lib:$PREFIX_DIR/lib" "$LOCAL_PREFIX/bin/swayfx"
 
 if [ -r /system/lib64/libEGL.so ] && [ -r /system/lib64/libGLESv2.so ]; then
@@ -117,4 +118,4 @@ if [ -r /system/lib64/libEGL.so ] && [ -r /system/lib64/libGLESv2.so ]; then
   ln -sf /system/lib64/libGLESv2.so "$LOCAL_PREFIX/lib/android-egl/libGLESv2.so.2"
 fi
 
-echo "[+] Installed patched libwlroots-0.20.so, libscenefx-0.5.so, $LOCAL_PREFIX/bin/swayfx, and $LOCAL_PREFIX/bin/gpu"
+echo "[+] Installed patched libwlroots-0.20.so, libscenefx-0.5.so, $LOCAL_PREFIX/bin/swayfx, $LOCAL_PREFIX/bin/gpu, and $LOCAL_PREFIX/bin/virgl-angle"

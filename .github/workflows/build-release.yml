@@ -28,6 +28,7 @@ jobs:
         run: |
           scripts=(
             bin/gpu
+            bin/virgl-angle
             scripts/install-panvk.sh
             scripts/install-release.sh
             scripts/build-local.sh
@@ -223,6 +224,7 @@ jobs:
           ninja -C "$SWAYFX_SRC/build" sway/sway
           install -m 0755 "$SWAYFX_SRC/build/sway/sway" "${TERMUX_LOCAL}/bin/swayfx"
           install -m 0755 bin/gpu "${TERMUX_LOCAL}/bin/gpu"
+          install -m 0755 bin/virgl-angle "${TERMUX_LOCAL}/bin/virgl-angle"
           patchelf --set-rpath "${TERMUX_LOCAL}/lib:${TERMUX_PREFIX}/lib" "${TERMUX_LOCAL}/bin/swayfx"
 
       - name: Verify ELF binaries & package release tarball
@@ -237,6 +239,7 @@ jobs:
           tar -czf dist/swayfx-panvk-termux-aarch64.tar.gz -C "${TERMUX_LOCAL}" \
             bin/swayfx \
             bin/gpu \
+            bin/virgl-angle \
             lib/libwlroots-0.20.so \
             lib/libscenefx-0.5.so \
             lib/pkgconfig/wlroots-0.20.pc \

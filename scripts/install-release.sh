@@ -56,6 +56,7 @@ fi
 mkdir -p "$LOCAL_PREFIX"
 tar -xzf "$TMP_DIR/${ASSET_NAME}" -C "$LOCAL_PREFIX"
 chmod 0755 "$LOCAL_PREFIX/bin/swayfx" "$LOCAL_PREFIX/bin/gpu"
+[ -f "$LOCAL_PREFIX/bin/virgl-angle" ] && chmod 0755 "$LOCAL_PREFIX/bin/virgl-angle"
 
 if command -v patchelf >/dev/null 2>&1; then
   patchelf --set-rpath "$LOCAL_PREFIX/lib:$PREFIX_DIR/lib" "$LOCAL_PREFIX/lib/libscenefx-0.5.so" 2>/dev/null || true
