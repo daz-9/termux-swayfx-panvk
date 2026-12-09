@@ -182,7 +182,7 @@ int handle_activity_event(tgui_event *e, struct wlr_tgui_output *output) {
     case TGUI_EVENT_FRAME_COMPLETE: {
         bool redraw = false;
 
-        if (wlr_queue_length(&output->idle_queue) > 0) {
+        if (wlr_queue_length(&output->idle_queue) > 1) {
             struct wl_list *elm = wlr_queue_pull(&output->idle_queue, true);
             struct wlr_tgui_buffer *buf = wl_container_of(elm, buf, link);
             wlr_buffer_unlock(&buf->wlr_buffer);

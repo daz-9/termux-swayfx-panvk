@@ -1,0 +1,81 @@
+diff --git a/render/fx_renderer/fx_framebuffer.c b/render/fx_renderer/fx_framebuffer.c
+index 93805cf..88d2eba 100644
+--- a/render/fx_renderer/fx_framebuffer.c
++++ b/render/fx_renderer/fx_framebuffer.c
+@@ -170,19 +170,27 @@ struct fx_framebuffer *fx_framebuffer_get_or_create(struct fx_renderer *renderer
+ 	buffer->renderer = renderer;
+ 
+ 	struct wlr_dmabuf_attributes dmabuf = {0};
+-#if WLR_HAS_TERMUXGUI_BACKEND
+ 	void *ahb = NULL;
++	uint32_t ahb_format = 0;
++#if WLR_HAS_TERMUXGUI_BACKEND
+ 	if (renderer->egl->exts.ANDROID_image_native_buffer &&
+ 			(ahb = wlr_tgui_buffer_get_ahb(wlr_buffer)) != NULL) {
++		ahb_format = wlr_tgui_buffer_get_format(wlr_buffer);
++	}
++#endif
++	if (ahb == NULL && renderer->egl->exts.ANDROID_image_native_buffer &&
++			(ahb = wlr_ahb_buffer_get_ahb(wlr_buffer)) != NULL) {
++		ahb_format = wlr_ahb_buffer_get_format(wlr_buffer);
++	}
++	if (ahb != NULL) {
+ 		buffer->image = wlr_egl_create_image_from_ahb(renderer->egl, ahb);
+ 		if (buffer->image == EGL_NO_IMAGE_KHR) {
+ 			goto error_buffer;
+ 		}
+ 		buffer->is_ahb = true;
+ 		buffer->is_data_ptr = false;
+-		buffer->drm_format = wlr_tgui_buffer_get_format(wlr_buffer);
++		buffer->drm_format = ahb_format;
+ 	} else
+-#endif
+ 	if ((renderer->wlr_renderer.render_buffer_caps & WLR_BUFFER_CAP_DMABUF) &&
+ 			wlr_buffer_get_dmabuf(wlr_buffer, &dmabuf)) {
+ 		buffer->image = wlr_egl_create_image_from_dmabuf(renderer->egl,
+diff --git a/render/fx_renderer/fx_pass.c b/render/fx_renderer/fx_pass.c
+index 2915365..9691083 100644
+--- a/render/fx_renderer/fx_pass.c
++++ b/render/fx_renderer/fx_pass.c
+@@ -158,23 +158,27 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
+ 			goto out;
+ 		}
+ 	} else {
+-#if WLR_HAS_TERMUXGUI_BACKEND
+ 		if (pass->buffer->is_ahb) {
+-			EGLSyncKHR sync = wlr_egl_create_sync(renderer->egl, -1);
+-			glFlush();
+-			int fence_fd = -1;
+-			if (sync != EGL_NO_SYNC_KHR) {
+-				fence_fd = wlr_egl_dup_fence_fd(renderer->egl, sync);
+-				wlr_egl_destroy_sync(renderer->egl, sync);
+-			}
+-			if (fence_fd >= 0) {
+-				wlr_tgui_buffer_set_acquire_fence(pass->buffer->buffer, fence_fd);
+-			} else {
++#if WLR_HAS_TERMUXGUI_BACKEND
++			if (wlr_tgui_buffer_get_ahb(pass->buffer->buffer) != NULL) {
++				EGLSyncKHR sync = wlr_egl_create_sync(renderer->egl, -1);
++				glFlush();
++				int fence_fd = -1;
++				if (sync != EGL_NO_SYNC_KHR) {
++					fence_fd = wlr_egl_dup_fence_fd(renderer->egl, sync);
++					wlr_egl_destroy_sync(renderer->egl, sync);
++				}
++				if (fence_fd >= 0) {
++					wlr_tgui_buffer_set_acquire_fence(pass->buffer->buffer, fence_fd);
++				} else {
++					glFinish();
++				}
++			} else
++#endif
++			{
+ 				glFinish();
+ 			}
+-		} else
+-#endif
+-		{
++		} else {
+ 			glFlush();
+ 		}
+ 	}
